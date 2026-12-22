@@ -20,7 +20,6 @@ class BotService : Service() {
     private var mp: MediaProjection? = null
     private var vd: VirtualDisplay? = null
     private var ir: ImageReader? = null
-    private var dl: DisplayManager.DisplayListener? = null
     private lateinit var wm: WindowManager
     private var ov: LinearLayout? = null
     private var statusView: TextView? = null
@@ -60,53 +59,37 @@ class BotService : Service() {
             mp = (getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager).getMediaProjection(code, data)
             mp?.registerCallback(object : MediaProjection.Callback() {}, wh)
             startCapture()
-            registerDisplayListener()
             overlay()
         }
         return START_NOT_STICKY
     }
 
-    private fun registerDisplayListener() {
-        if (dl != null) return
-        val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
-        dl = object : DisplayManager.DisplayListener {
-            override fun onDisplayAdded(displayId: Int) {}
-            override fun onDisplayRemoved(displayId: Int) {}
-            override fun onDisplayChanged(displayId: Int) {
-                wh.post {
-                    Thread.sleep(300)
-                    startCapture()
-                }
-            }
-        }
-        dm.registerDisplayListener(dl, wh)
-    }
-
     private fun startCapture() {
-        try { vd?.release() } catch (_: Exception) {}
-        try { ir?.close() } catch (_: Exception) {}
-        vd = null; ir = null
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels; val h = dm.heightPixels; val d = dm.densityDpi
-        ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        vd = mp?.createVirtualDisplay("cap", w, h, d,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, ir?.surface, null, wh)
-        ir?.setOnImageAvailableListener({ r ->
-            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-            val now = System.currentTimeMillis()
-            if (now - last < 120) { img.close(); return@setOnImageAvailableListener }
-            last = now
-            val pl = img.planes[0]; val buf = pl.buffer
-            val ps = pl.pixelStride; val rs = pl.rowStride
-            val pad = rs - ps * img.width
-            val bm = Bitmap.createBitmap(img.width + pad / ps, img.height, Bitmap.Config.ARGB_8888)
-            bm.copyPixelsFromBuffer(buf)
-            val cr = Bitmap.createBitmap(bm, 0, 0, img.width, img.height)
-            bm.recycle(); img.close()
-            if (enabled) Detector.process(cr, s)
-            updateUi()
-            cr.recycle()
-        }, wh)
+        try {
+            val dm = resources.displayMetrics
+            val w = dm.widthPixels; val h = dm.heightPixels; val d = dm.densityDpi
+            ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            vd = mp?.createVirtualDisplay("cap", w, h, d,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, ir?.surface, null, wh)
+            ir?.setOnImageAvailableListener({ r ->
+                try {
+                    val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val now = System.currentTimeMillis()
+                    if (now - last < 120) { img.close(); return@setOnImageAvailableListener }
+                    last = now
+                    val pl = img.planes[0]; val buf = pl.buffer
+                    val ps = pl.pixelStride; val rs = pl.rowStride
+                    val pad = rs - ps * img.width
+                    val bm = Bitmap.createBitmap(img.width + pad / ps, img.height, Bitmap.Config.ARGB_8888)
+                    bm.copyPixelsFromBuffer(buf)
+                    val cr = Bitmap.createBitmap(bm, 0, 0, img.width, img.height)
+                    bm.recycle(); img.close()
+                    if (enabled) Detector.process(cr, s)
+                    updateUi()
+                    cr.recycle()
+                } catch (_: Exception) {}
+            }, wh)
+        } catch (_: Exception) {}
     }
 
     private fun updateUi() {
@@ -184,7 +167,6 @@ class BotService : Service() {
         try { vd?.release() } catch (_: Exception) {}
         try { mp?.stop() } catch (_: Exception) {}
         try { ir?.close() } catch (_: Exception) {}
-        dl?.let { try { (getSystemService(DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(it) } catch (_: Exception) {} }
         ov?.let { mh.post { wm.removeView(it) } }
         wt.quitSafely()
         super.onDestroy()
