@@ -29,8 +29,67 @@ class BotService : Service() {
     private val mh = Handler(Looper.getMainLooper())
     private var last = 0L
     private var lastUi = 0L
+    private var serverSocket: ServerSocket? = null
+    private val frameLock = Any()
+    private var latestFrame: Bitmap? = null
+    private val aiLock = Any()
+    @Volatile private var aiLoopActive = false
+    @Volatile private var destroyed = false
+    @Volatile private var screenW = 0
+    @Volatile private var screenH = 0
     @Volatile private var enabled = true
     @Volatile private var run = false
+
+    private val aiRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (destroyed || !enabled || !s.aiEnabled || Detector.lastState != Detector.State.FLIGHT) {
+                stopAiLoopAndRelease()
+                return
+            }
+            val snap: Bitmap? = synchronized(frameLock) {
+                val src = latestFrame
+                if (src != null && !src.isRecycled) {
+                    try {
+                        val w = src.width; val h = src.height
+                        val longest = maxOf(w, h)
+                        if (longest > 768) {
+                            val ratio = 768f / longest.toFloat()
+                            val nw = (w * ratio).toInt().coerceAtLeast(1)
+                            val nh = (h * ratio).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(src, nw, nh, true)
+                        } else {
+                            src.copy(Bitmap.Config.ARGB_8888, false)
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
+            if (snap != null && !snap.isRecycled) {
+                val sw = if (screenW > 1) screenW else snap.width
+                val sh = if (screenH > 1) screenH else snap.height
+                try {
+                    AiClient.sendFrame(snap, s) { action ->
+                        if (!destroyed && enabled && s.aiEnabled && Detector.lastState == Detector.State.FLIGHT) {
+                            Detector.executeAction(action, sw, sh)
+                        }
+                    }
+                } finally {
+                    if (!snap.isRecycled) snap.recycle()
+                }
+            }
+            val interval = 1000L / s.aiFps.coerceIn(BotSettings.MIN_AI_FPS, BotSettings.MAX_AI_FPS)
+            synchronized(aiLock) {
+                if (!destroyed && aiLoopActive && enabled && s.aiEnabled && Detector.lastState == Detector.State.FLIGHT) {
+                    wh.postDelayed(this, interval)
+                } else {
+                    aiLoopActive = false
+                }
+            }
+        }
+    }
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -68,28 +127,91 @@ class BotService : Service() {
         try {
             val dm = resources.displayMetrics
             val w = dm.widthPixels; val h = dm.heightPixels; val d = dm.densityDpi
+            screenW = w; screenH = h
             ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
             vd = mp?.createVirtualDisplay("cap", w, h, d,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, ir?.surface, null, wh)
             ir?.setOnImageAvailableListener({ r ->
+                var cr: Bitmap? = null
+                var crOwnedByLatest = false
                 try {
                     val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    val now = System.currentTimeMillis()
-                    if (now - last < 120) { img.close(); return@setOnImageAvailableListener }
-                    last = now
-                    val pl = img.planes[0]; val buf = pl.buffer
-                    val ps = pl.pixelStride; val rs = pl.rowStride
-                    val pad = rs - ps * img.width
-                    val bm = Bitmap.createBitmap(img.width + pad / ps, img.height, Bitmap.Config.ARGB_8888)
-                    bm.copyPixelsFromBuffer(buf)
-                    val cr = Bitmap.createBitmap(bm, 0, 0, img.width, img.height)
-                    bm.recycle(); img.close()
-                    if (enabled) Detector.process(cr, s)
+                    try {
+                        val now = System.currentTimeMillis()
+                        if (now - last < 120) return@setOnImageAvailableListener
+                        last = now
+                        val pl = img.planes[0]; val buf = pl.buffer
+                        val ps = pl.pixelStride; val rs = pl.rowStride
+                        val pad = rs - ps * img.width
+                        val padPixels = if (pad > 0 && ps > 0) pad / ps else 0
+                        val bm = Bitmap.createBitmap(img.width + padPixels, img.height, Bitmap.Config.ARGB_8888)
+                        try {
+                            bm.copyPixelsFromBuffer(buf)
+                            cr = if (padPixels == 0) {
+                                bm
+                            } else {
+                                val cropped = Bitmap.createBitmap(bm, 0, 0, img.width, img.height)
+                                bm.recycle()
+                                cropped
+                            }
+                        } catch (e: Exception) {
+                            if (cr !== bm && !bm.isRecycled) bm.recycle()
+                            throw e
+                        }
+                    } finally {
+                        img.close()
+                    }
+                    val frame = cr ?: return@setOnImageAvailableListener
+                    screenW = frame.width; screenH = frame.height
+
+                    val prevState = Detector.lastState
+                    if (enabled) Detector.process(frame, s, skipAiInProcess = true)
+                    val curState = Detector.lastState
+
+                    if (!destroyed && enabled && s.aiEnabled && curState == Detector.State.FLIGHT) {
+                        var old: Bitmap?
+                        synchronized(frameLock) {
+                            old = latestFrame
+                            latestFrame = frame
+                            crOwnedByLatest = true
+                        }
+                        old?.let { if (!it.isRecycled) it.recycle() }
+                        ensureAiLoop()
+                    } else if (prevState == Detector.State.FLIGHT || aiLoopActive) {
+                        stopAiLoopAndRelease()
+                    }
                     updateUi()
-                    cr.recycle()
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                } finally {
+                    if (!crOwnedByLatest && cr != null && !cr.isRecycled) {
+                        cr.recycle()
+                    }
+                }
             }, wh)
         } catch (_: Exception) {}
+    }
+
+    private fun ensureAiLoop() {
+        synchronized(aiLock) {
+            if (destroyed || aiLoopActive || !enabled || !s.aiEnabled || Detector.lastState != Detector.State.FLIGHT) return
+            aiLoopActive = true
+            wh.removeCallbacks(aiRunnable)
+            wh.post(aiRunnable)
+        }
+    }
+
+    private fun stopAiLoopAndRelease() {
+        synchronized(aiLock) {
+            aiLoopActive = false
+            wh.removeCallbacks(aiRunnable)
+        }
+        Detector.releaseHold()
+        val old: Bitmap?
+        synchronized(frameLock) {
+            old = latestFrame
+            latestFrame = null
+        }
+        old?.let { if (!it.isRecycled) it.recycle() }
     }
 
     private fun updateUi() {
@@ -106,6 +228,7 @@ class BotService : Service() {
         Thread {
             try {
                 val ss = ServerSocket(8080)
+                serverSocket = ss
                 while (run) handle(ss.accept())
             } catch (_: Exception) {}
         }.apply { isDaemon = true; start() }
@@ -118,15 +241,31 @@ class BotService : Service() {
             val u = Uri.parse("http://127.0.0.1$p")
             var body = json()
             when (u.path) {
-                "/start" -> { enabled = true; s.enabled = true; body = "{\"enabled\":true}" }
-                "/stop" -> { enabled = false; s.enabled = false; body = "{\"enabled\":false}" }
-                "/state" -> body = "{\"state\":\"${Detector.lastState.name}\",\"diag\":\"${Detector.lastDiag}\"}"
+                "/start" -> {
+                    enabled = true; s.enabled = true
+                    ensureAiLoop()
+                    body = "{\"enabled\":true}"
+                }
+                "/stop" -> {
+                    enabled = false; s.enabled = false
+                    stopAiLoopAndRelease()
+                    body = "{\"enabled\":false}"
+                }
+                "/state" -> body = "{\"state\":\"${Detector.lastState.name}\",\"diag\":\"${escapeJson(Detector.lastDiag)}\"}"
                 "/config" -> {
                     u.getQueryParameter("autoStart")?.let { s.autoStart = it == "1" || it == "true" }
                     u.getQueryParameter("autoUpgrade")?.let { s.autoUpgrade = it == "1" || it == "true" }
                     u.getQueryParameter("flightMode")?.toIntOrNull()?.let { s.flightMode = it }
                     u.getQueryParameter("interval")?.toLongOrNull()?.let { s.swipeInterval = it }
                     u.getQueryParameter("distance")?.toIntOrNull()?.let { s.swipeDistance = it }
+                    u.getQueryParameter("aiEnabled")?.let {
+                        val v = it == "1" || it == "true"
+                        s.aiEnabled = v
+                        if (v) ensureAiLoop() else stopAiLoopAndRelease()
+                    }
+                    u.getQueryParameter("aiFps")?.toIntOrNull()?.let {
+                        s.aiFps = it.coerceIn(BotSettings.MIN_AI_FPS, BotSettings.MAX_AI_FPS)
+                    }
                     body = json()
                 }
             }
@@ -134,7 +273,10 @@ class BotService : Service() {
         } catch (_: Exception) {} finally { try { sock.close() } catch (_: Exception) {} }
     }
 
-    private fun json() = "{\"enabled\":$enabled,\"autoStart\":${s.autoStart},\"autoUpgrade\":${s.autoUpgrade},\"flightMode\":${s.flightMode},\"swipeInterval\":${s.swipeInterval},\"swipeDistance\":${s.swipeDistance},\"state\":\"${Detector.lastState.name}\"}"
+    private fun escapeJson(value: String): String =
+        value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
+
+    private fun json() = "{\"enabled\":$enabled,\"autoStart\":${s.autoStart},\"autoUpgrade\":${s.autoUpgrade},\"flightMode\":${s.flightMode},\"swipeInterval\":${s.swipeInterval},\"swipeDistance\":${s.swipeDistance},\"aiEnabled\":${s.aiEnabled},\"aiFps\":${s.aiFps},\"state\":\"${Detector.lastState.name}\"}"
 
     private fun overlay() {
         if (ov != null) return
@@ -149,26 +291,45 @@ class BotService : Service() {
         fun addSw(txt: String, chk: Boolean, cb: (Boolean) -> Unit) {
             ll.addView(Switch(this).apply { text = txt; setTextColor(Color.WHITE); isChecked = chk; setOnCheckedChangeListener { _, v -> cb(v) } })
         }
-        addSw("Вкл", s.enabled) { enabled = it; s.enabled = it }
+        addSw("Вкл", s.enabled) {
+            enabled = it; s.enabled = it
+            if (it) ensureAiLoop() else stopAiLoopAndRelease()
+        }
         addSw("Авто-старт", s.autoStart) { s.autoStart = it }
         addSw("Авто-улучшение", s.autoUpgrade) { s.autoUpgrade = it }
         addSw("Уклонение", s.flightMode == 1) { s.flightMode = if (it) 1 else 0 }
+        addSw("AI-режим", s.aiEnabled) {
+            s.aiEnabled = it
+            if (it) ensureAiLoop() else stopAiLoopAndRelease()
+        }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-            if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            else WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = 50; y = 200 }
-        mh.post { wm.addView(ll, lp); ov = ll }
+        mh.post {
+            if (!destroyed && ov == null) {
+                try {
+                    wm.addView(ll, lp)
+                    ov = ll
+                } catch (_: Exception) {}
+            }
+        }
     }
 
     override fun onDestroy() {
+        destroyed = true
         run = false
+        stopAiLoopAndRelease()
+        try { serverSocket?.close() } catch (_: Exception) {}
         try { vd?.release() } catch (_: Exception) {}
         try { mp?.stop() } catch (_: Exception) {}
         try { ir?.close() } catch (_: Exception) {}
-        ov?.let { mh.post { wm.removeView(it) } }
+        val view = ov
+        ov = null
+        view?.let { mh.post { try { wm.removeView(it) } catch (_: Exception) {} } }
         wt.quitSafely()
         super.onDestroy()
     }
 }
+

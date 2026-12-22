@@ -7,6 +7,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
 import android.view.accessibility.AccessibilityManager
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
@@ -19,7 +22,7 @@ class MainActivity : AppCompatActivity() {
         val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48,48,48,48) }
         st = TextView(this).apply { text = "Статус: не запущен" }
         l.addView(st)
-        l.addView(TextView(this).apply { text = "API: http://127.0.0.1:8080/status" })
+        l.addView(TextView(this).apply { text = "API: http://127.0.0.1:8080/state" })
         fun btn(t: String, cb: () -> Unit) = l.addView(Button(this).apply { text = t; setOnClickListener { cb() } })
         btn("1. Разрешить оверлей") { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
         btn("2. Включить Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
@@ -43,6 +46,53 @@ class MainActivity : AppCompatActivity() {
         sw("Авто-старт", s.autoStart) { s.autoStart = it }
         sw("Авто-улучшение", s.autoUpgrade) { s.autoUpgrade = it }
         sw("Режим уклонения", s.flightMode == 1) { s.flightMode = if (it) 1 else 0 }
+        sw("AI-режим", s.aiEnabled) { s.aiEnabled = it }
+        seek("AI FPS", s.aiFps.toLong().coerceIn(1L, 5L), 4, 1) { s.aiFps = it.toInt() }
+        fun edit(label: String, initial: String, hint: String, type: Int, onChange: (String) -> Unit): EditText {
+            l.addView(TextView(this).apply { text = label })
+            return EditText(this).apply {
+                this.hint = hint
+                isSingleLine = true
+                this.inputType = type
+                setText(initial)
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(cs: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(cs: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(ed: Editable?) {
+                        onChange(ed?.toString()?.trim() ?: "")
+                    }
+                })
+                l.addView(this)
+            }
+        }
+        val urlInput = edit(
+            "AI URL",
+            s.aiUrl,
+            BotSettings.DEFAULT_AI_URL,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        ) { s.aiUrl = it }
+        val keyInput = edit(
+            "AI Key",
+            s.aiKey,
+            "sk-...",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        ) { s.aiKey = it }
+        val modelInput = edit(
+            "AI Model",
+            s.aiModel,
+            BotSettings.DEFAULT_AI_MODEL,
+            InputType.TYPE_CLASS_TEXT
+        ) { s.aiModel = it }
+        btn("Сохранить AI-настройки") {
+            s.aiUrl = urlInput.text.toString().trim()
+            s.aiKey = keyInput.text.toString().trim()
+            val modelVal = modelInput.text.toString().trim().ifEmpty { BotSettings.DEFAULT_AI_MODEL }
+            s.aiModel = modelVal
+            if (modelInput.text.toString().trim().isEmpty()) {
+                modelInput.setText(modelVal)
+            }
+            st.text = "AI-настройки сохранены"
+        }
         setContentView(ScrollView(this).apply { addView(l) })
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1002)
     }
